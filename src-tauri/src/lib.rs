@@ -1,4 +1,7 @@
-use wslsweep_core::{DirectoryScan, DistroSummary, ProtectedPathVerdict, SpaceSnapshot};
+use wslsweep_core::{
+    CompactResult, DeleteResult, DirectoryScan, DistroSummary, FstrimResult, PreflightReport,
+    ProtectedPathVerdict, ReclaimPreflight, ShutdownResult, SpaceSnapshot,
+};
 
 #[tauri::command]
 async fn list_distros() -> Result<Vec<DistroSummary>, String> {
@@ -48,6 +51,72 @@ async fn scan_directory(
     .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn preflight_delete(
+    distro: String,
+    path: String,
+    as_root: Option<bool>,
+) -> Result<PreflightReport, String> {
+    let root = as_root.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        wslsweep_core::preflight_delete(&distro, &path, root)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn execute_delete(
+    distro: String,
+    path: String,
+    stop_services: Option<Vec<String>>,
+    use_root: bool,
+) -> Result<DeleteResult, String> {
+    let services = stop_services.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        wslsweep_core::execute_delete(&distro, &path, &services, use_root)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reclaim_preflight(distro: String) -> Result<ReclaimPreflight, String> {
+    tauri::async_runtime::spawn_blocking(move || wslsweep_core::reclaim_preflight(&distro))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_fstrim(distro: String) -> Result<FstrimResult, String> {
+    tauri::async_runtime::spawn_blocking(move || wslsweep_core::run_fstrim(&distro))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn shutdown_wsl(timeout_secs: Option<u64>) -> Result<ShutdownResult, String> {
+    let timeout = timeout_secs.unwrap_or(20);
+    tauri::async_runtime::spawn_blocking(move || wslsweep_core::shutdown_wsl(timeout))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn compact_vhdx(distro: String, restore_sparse: bool) -> Result<CompactResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wslsweep_core::compact_vhdx(&distro, restore_sparse)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -56,6 +125,12 @@ pub fn run() {
             get_space_snapshot,
             check_delete_safety,
             scan_directory,
+            preflight_delete,
+            execute_delete,
+            reclaim_preflight,
+            run_fstrim,
+            shutdown_wsl,
+            compact_vhdx,
         ])
         .run(tauri::generate_context!())
         .expect("error while running wslsweep");

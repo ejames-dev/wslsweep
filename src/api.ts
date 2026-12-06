@@ -1,9 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BlockerProcess,
+  CompactResult,
+  DeleteResult,
   DirectoryEntry,
   DirectoryScan,
+  DistroState,
   DistroSummary,
+  FstrimResult,
+  PreflightReport,
   ProtectedPathVerdict,
+  ReclaimPreflight,
+  ShutdownResult,
   SpaceSnapshot,
 } from "./types";
 
@@ -20,6 +28,10 @@ export function isTauriRuntime(): boolean {
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 
+function previewDelay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 const MOCK_DISTRO: DistroSummary = {
   name: "Ubuntu",
   isDefault: true,
@@ -30,31 +42,68 @@ const MOCK_DISTRO: DistroSummary = {
     "C:\\Users\\evanj\\AppData\\Local\\wsl\\{d5e4f530-315c-41a7-9cdf-8a5e7a670cb9}\\ext4.vhdx",
 };
 
-const MOCK_SNAPSHOT: SpaceSnapshot = {
-  distro: MOCK_DISTRO,
-  vhdx: {
-    path: MOCK_DISTRO.vhdxPath!,
-    logicalBytes: 251 * GIB,
-    onDiskBytes: 249.5 * GIB,
-    isSparse: true,
-  },
-  linux: {
-    filesystem: "/dev/sdd",
-    totalBytes: 1007 * GIB,
-    usedBytes: 229 * GIB,
-    availableBytes: 728 * GIB,
-    discardEnabled: true,
-    defaultUser: "evanj",
-    homeDir: "/home/evanj",
-  },
-  hostDrive: {
-    root: "C:\\",
-    totalBytes: 475 * GIB,
-    freeBytes: 7.3 * GIB,
-  },
-  reclaimableBytes: 20.5 * GIB,
-  warnings: ["Host drive C:\\ is critically low on free space (< 10 GiB)."],
+const mockPreviewState = {
+  distroState: "running" as DistroState,
+  vhdxLogicalBytes: 251 * GIB,
+  vhdxOnDiskBytes: 249.5 * GIB,
+  linuxUsedBytes: 229 * GIB,
+  hostFreeBytes: 7.3 * GIB,
+  hostTotalBytes: 475 * GIB,
+  isSparse: true,
+  dockerRunning: true,
 };
+
+function currentMockDistro(): DistroSummary {
+  return {
+    ...MOCK_DISTRO,
+    state: mockPreviewState.distroState,
+  };
+}
+
+function buildMockSnapshot(): SpaceSnapshot {
+  const distro = currentMockDistro();
+  const isRunning = mockPreviewState.distroState === "running";
+  const reclaimableBytes = isRunning
+    ? Math.max(0, mockPreviewState.vhdxOnDiskBytes - mockPreviewState.linuxUsedBytes)
+    : 0;
+  const warnings: string[] = [];
+  if (mockPreviewState.hostFreeBytes < 10 * GIB) {
+    warnings.push("Host drive C:\\ is critically low on free space (< 10 GiB).");
+  }
+  if (!isRunning) {
+    warnings.push(
+      `Distro \`${distro.name}\` is Stopped — Linux df usage was not queried so WSL stays stopped.`,
+    );
+  }
+
+  return {
+    distro,
+    vhdx: {
+      path: MOCK_DISTRO.vhdxPath!,
+      logicalBytes: mockPreviewState.vhdxLogicalBytes,
+      onDiskBytes: mockPreviewState.vhdxOnDiskBytes,
+      isSparse: mockPreviewState.isSparse,
+    },
+    linux: isRunning
+      ? {
+          filesystem: "/dev/sdd",
+          totalBytes: 1007 * GIB,
+          usedBytes: mockPreviewState.linuxUsedBytes,
+          availableBytes: 1007 * GIB - mockPreviewState.linuxUsedBytes - 50 * GIB,
+          discardEnabled: true,
+          defaultUser: "evanj",
+          homeDir: "/home/evanj",
+        }
+      : null,
+    hostDrive: {
+      root: "C:\\",
+      totalBytes: mockPreviewState.hostTotalBytes,
+      freeBytes: mockPreviewState.hostFreeBytes,
+    },
+    reclaimableBytes,
+    warnings,
+  };
+}
 
 function mockEntry(
   overrides: Partial<DirectoryEntry> & Pick<DirectoryEntry, "name" | "path" | "sizeBytes">,
@@ -224,7 +273,7 @@ const MOCK_SCANS: Record<string, DirectoryEntry[]> = {
 
 export async function listDistros(): Promise<DistroSummary[]> {
   if (!isTauriRuntime()) {
-    return [MOCK_DISTRO];
+    return [currentMockDistro()];
   }
   return invoke<DistroSummary[]>("list_distros");
 }
@@ -234,7 +283,10 @@ export async function getSpaceSnapshot(
   wakeIfStopped = false,
 ): Promise<SpaceSnapshot> {
   if (!isTauriRuntime()) {
-    return MOCK_SNAPSHOT;
+    if (wakeIfStopped && mockPreviewState.distroState === "stopped") {
+      mockPreviewState.distroState = "running";
+    }
+    return buildMockSnapshot();
   }
   return invoke<SpaceSnapshot>("get_space_snapshot", {
     distroName,
@@ -311,4 +363,298 @@ export async function scanDirectory(
     asRoot,
     wakeIfStopped,
   });
+}
+
+export async function preflightDelete(
+  distro: string,
+  path: string,
+  asRoot = false,
+): Promise<PreflightReport> {
+  if (!isTauriRuntime()) {
+    const normalized = path.trim().replace(/\/+/g, "/").replace(/\/$/, "") || "/";
+    const verdict = await checkDeleteSafety(normalized, "evanj");
+    if (!verdict.allowed) {
+      return {
+        distro,
+        path,
+        normalizedPath: normalized,
+        exists: true,
+        kind: "directory",
+        sizeBytes: 0,
+        defaultUser: "evanj",
+        scannedAsRoot: asRoot,
+        uid: 0,
+        owner: "root",
+        parentOwner: "root",
+        requiresRoot: true,
+        rootReason: null,
+        nestedOtherOwners: [],
+        unreadableCount: 0,
+        protectedVerdict: verdict,
+        openHandles: [],
+        systemdUnits: [],
+        gitRepos: [],
+        riskLevel: "blocked",
+        warnings: verdict.reason ? [verdict.reason] : [],
+        durationMs: 12,
+      };
+    }
+
+    const isOllama = normalized.includes("ollama");
+    const isProject = normalized.includes("/projects/");
+    return {
+      distro,
+      path,
+      normalizedPath: normalized,
+      exists: true,
+      kind: "directory",
+      sizeBytes: isOllama ? 8.6 * GIB : isProject ? 28.1 * GIB : 4.1 * GIB,
+      defaultUser: "evanj",
+      scannedAsRoot: asRoot,
+      uid: isOllama ? 999 : 1000,
+      owner: isOllama ? "ollama" : "evanj",
+      parentOwner: isOllama ? "root" : "evanj",
+      requiresRoot: isOllama || normalized.includes(".9router"),
+      rootReason: isOllama
+        ? "target is owned by `ollama` (uid 999); parent directory `/usr/share` is owned by `root`"
+        : normalized.includes(".9router")
+          ? "target is owned by `root` (uid 0)"
+          : null,
+      nestedOtherOwners: isOllama ? ["ollama"] : [],
+      unreadableCount: 0,
+      protectedVerdict: verdict,
+      openHandles: isOllama
+        ? [{ pid: 942, user: "ollama", command: "ollama", path: `${normalized}/.ollama`, access: "fd" }]
+        : [],
+      systemdUnits: isOllama
+        ? [
+            {
+              unit: "ollama.service",
+              activeState: "active",
+              subState: "running",
+              isActive: true,
+              matchedProperty: "WorkingDirectory",
+              matchedValue: normalized,
+            },
+          ]
+        : [],
+      gitRepos: isProject
+        ? [
+            {
+              repoPath: normalized,
+              branch: "feat/cleanup",
+              dirtyFiles: 2,
+              untrackedFiles: 1,
+              unpushedCommits: 2,
+              unpushedSubjects: ["a1b2c3d wip refactor", "d4e5f6a add tests"],
+              hasRemote: true,
+              stashCount: 0,
+            },
+          ]
+        : [],
+      riskLevel: isOllama || isProject ? "high" : normalized.includes(".9router") ? "caution" : "safe",
+      warnings: isOllama
+        ? ["1 active systemd unit references this path — stop it before deleting."]
+        : isProject
+          ? ["1 git repository inside target contains 2 unpushed local commits that will be permanently lost."]
+          : [],
+      durationMs: 94,
+    };
+  }
+
+  return invoke<PreflightReport>("preflight_delete", {
+    distro,
+    path,
+    asRoot,
+  });
+}
+
+export async function executeDelete(
+  distro: string,
+  path: string,
+  stopServices: string[],
+  useRoot: boolean,
+): Promise<DeleteResult> {
+  if (!isTauriRuntime()) {
+    const normalized = path.trim().replace(/\/+/g, "/").replace(/\/$/, "") || "/";
+    return {
+      distro,
+      path,
+      normalizedPath: normalized,
+      deleted: true,
+      usedRoot: useRoot,
+      stoppedServices: stopServices,
+      freedEstimateBytes: 4.1 * GIB,
+      durationMs: 310,
+      warnings: [],
+    };
+  }
+
+  return invoke<DeleteResult>("execute_delete", {
+    distro,
+    path,
+    stopServices,
+    useRoot,
+  });
+}
+
+export async function reclaimPreflight(distro: string): Promise<ReclaimPreflight> {
+  if (!isTauriRuntime()) {
+    const isRunning = mockPreviewState.distroState === "running";
+    const blockers: BlockerProcess[] = [];
+    if (mockPreviewState.dockerRunning) {
+      blockers.push({
+        name: "Docker Desktop.exe",
+        pid: 14820,
+        category: "docker",
+        detail: "Docker Desktop WSL2 backend may automatically re-wake WSL after wsl --shutdown",
+      });
+    }
+    if (isRunning) {
+      blockers.push(
+        {
+          name: "wslhost.exe",
+          pid: 19244,
+          category: "wsl",
+          detail: "Active WSL2 terminal session host",
+        },
+        {
+          name: "Code.exe",
+          pid: 22108,
+          category: "ide",
+          detail: "VS Code window (Remote-WSL connections will disconnect on shutdown)",
+        },
+      );
+    }
+
+    const warnings: string[] = [];
+    if (mockPreviewState.hostFreeBytes < 10 * GIB) {
+      warnings.push("Host drive C:\\ has less than 10 GiB free.");
+    }
+    if (mockPreviewState.isSparse) {
+      warnings.push(
+        "Sparse VHD is enabled — WSLSweep will temporarily toggle --set-sparse false before diskpart compaction.",
+      );
+    }
+
+    return {
+      distro,
+      distroState: mockPreviewState.distroState,
+      vhdxPath: MOCK_DISTRO.vhdxPath!,
+      vhdxLogicalBytes: mockPreviewState.vhdxLogicalBytes,
+      vhdxOnDiskBytes: mockPreviewState.vhdxOnDiskBytes,
+      isSparse: mockPreviewState.isSparse,
+      linuxUsedBytes: isRunning ? mockPreviewState.linuxUsedBytes : null,
+      reclaimableBytes: isRunning
+        ? Math.max(0, mockPreviewState.vhdxOnDiskBytes - mockPreviewState.linuxUsedBytes)
+        : 0,
+      hostDrive: {
+        root: "C:\\",
+        totalBytes: mockPreviewState.hostTotalBytes,
+        freeBytes: mockPreviewState.hostFreeBytes,
+      },
+      runningDistros: isRunning ? [distro] : [],
+      dockerRunning: mockPreviewState.dockerRunning,
+      blockers,
+      warnings,
+      canCompact: true,
+    };
+  }
+
+  return invoke<ReclaimPreflight>("reclaim_preflight", { distro });
+}
+
+export async function runFstrim(distro: string): Promise<FstrimResult> {
+  if (!isTauriRuntime()) {
+    await previewDelay(450);
+    mockPreviewState.distroState = "running";
+    const trimmedBytes = Math.max(
+      0,
+      Math.round(mockPreviewState.vhdxOnDiskBytes - mockPreviewState.linuxUsedBytes),
+    );
+    const trimmedGiB = (trimmedBytes / GIB).toFixed(2);
+    return {
+      distro,
+      trimmedBytes,
+      rawOutput: `/: ${trimmedGiB} GiB (${trimmedBytes} bytes) trimmed on /dev/sdd`,
+      durationMs: 1840,
+    };
+  }
+
+  return invoke<FstrimResult>("run_fstrim", { distro });
+}
+
+export async function shutdownWsl(timeoutSecs = 20): Promise<ShutdownResult> {
+  if (!isTauriRuntime()) {
+    await previewDelay(500);
+    mockPreviewState.distroState = "stopped";
+    return {
+      allStopped: true,
+      remainingRunning: [],
+      polls: 3,
+      durationMs: 1460,
+    };
+  }
+
+  return invoke<ShutdownResult>("shutdown_wsl", { timeoutSecs });
+}
+
+export async function compactVhdx(
+  distro: string,
+  restoreSparse: boolean,
+): Promise<CompactResult> {
+  if (!isTauriRuntime()) {
+    await previewDelay(650);
+    const beforeOnDiskBytes = mockPreviewState.vhdxOnDiskBytes;
+    const beforeHostFreeBytes = mockPreviewState.hostFreeBytes;
+    const sparseWasOn = mockPreviewState.isSparse;
+
+    const targetFloor = mockPreviewState.linuxUsedBytes + 1.2 * GIB;
+    const potentialGain = Math.max(0, beforeOnDiskBytes - targetFloor);
+    const reclaimedVhdxBytes = Math.round(potentialGain);
+    const afterOnDiskBytes = beforeOnDiskBytes - reclaimedVhdxBytes;
+    const afterHostFreeBytes = beforeHostFreeBytes + reclaimedVhdxBytes;
+
+    mockPreviewState.vhdxOnDiskBytes = afterOnDiskBytes;
+    mockPreviewState.hostFreeBytes = afterHostFreeBytes;
+    mockPreviewState.isSparse = restoreSparse;
+
+    const diskpartLog = [
+      "Microsoft DiskPart version 10.0.26100.1150",
+      "",
+      `select vdisk file="${MOCK_DISTRO.vhdxPath}"`,
+      "DiskPart successfully selected the virtual disk file.",
+      "",
+      "attach vdisk readonly",
+      "  100 percent completed",
+      "DiskPart successfully attached the virtual disk file.",
+      "",
+      "compact vdisk",
+      "  100 percent completed",
+      "DiskPart successfully compacted the virtual disk file.",
+      "",
+      "detach vdisk",
+      "DiskPart successfully detached the virtual disk file.",
+    ].join("\n");
+
+    return {
+      distro,
+      vhdxPath: MOCK_DISTRO.vhdxPath!,
+      sparseWasOn,
+      sparseToggledOff: sparseWasOn,
+      sparseRestored: restoreSparse,
+      beforeOnDiskBytes,
+      afterOnDiskBytes,
+      reclaimedVhdxBytes,
+      beforeHostFreeBytes,
+      afterHostFreeBytes,
+      reclaimedHostBytes: reclaimedVhdxBytes,
+      hostDriveRoot: "C:\\",
+      diskpartLog,
+      durationMs: 4820,
+      warnings: [],
+    };
+  }
+
+  return invoke<CompactResult>("compact_vhdx", { distro, restoreSparse });
 }

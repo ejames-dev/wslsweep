@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { checkDeleteSafety, getSpaceSnapshot, isTauriRuntime, listDistros } from "./api";
+import DeletePreflightDrawer from "./components/DeletePreflightDrawer";
+import ReclaimStepper from "./components/ReclaimStepper";
 import SpaceExplorer from "./components/SpaceExplorer";
 import { formatBytes, formatDistroState, percent } from "./format";
-import type { DistroSummary, ProtectedPathVerdict, SpaceSnapshot } from "./types";
+import type { DeleteResult, DistroSummary, ProtectedPathVerdict, SpaceSnapshot } from "./types";
 
-type ActiveTab = "explorer" | "overview";
+type ActiveTab = "explorer" | "reclaim" | "overview";
+
+const RECLAIM_BADGE_THRESHOLD_BYTES = 512 * 1024 * 1024;
 
 export default function App() {
   const [distros, setDistros] = useState<DistroSummary[]>([]);
@@ -18,52 +22,94 @@ export default function App() {
   const [safetyResult, setSafetyResult] = useState<ProtectedPathVerdict | null>(null);
   const [safetyError, setSafetyError] = useState<string | null>(null);
 
+  const [deleteTarget, setDeleteTarget] = useState<{ path: string; asRoot: boolean } | null>(null);
+  const [explorerRefreshToken, setExplorerRefreshToken] = useState<number>(0);
+  const [lastDeleteBanner, setLastDeleteBanner] = useState<DeleteResult | null>(null);
+
+  const selectedNameRef = useRef<string>(selectedName);
+  const snapshotReqIdRef = useRef<number>(0);
+
   const tauriMode = isTauriRuntime();
 
   const loadSnapshot = useCallback(async (distroName: string, wakeIfStopped = false) => {
+    const reqId = ++snapshotReqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const next = await getSpaceSnapshot(distroName, wakeIfStopped);
+      if (reqId !== snapshotReqIdRef.current) return;
       setSnapshot(next);
+      setDistros((prev) =>
+        prev.map((d) =>
+          d.name === next.distro.name ? { ...d, state: next.distro.state } : d,
+        ),
+      );
     } catch (err) {
+      if (reqId !== snapshotReqIdRef.current) return;
       setError(String(err));
     } finally {
-      setLoading(false);
+      if (reqId === snapshotReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   const refreshAll = useCallback(async () => {
+    const reqId = ++snapshotReqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const found = await listDistros();
+      if (reqId !== snapshotReqIdRef.current) return;
       setDistros(found);
+      const currentSelected = selectedNameRef.current;
       const preferred =
-        found.find((d) => d.name === selectedName) ??
+        found.find((d) => d.name === currentSelected) ??
         found.find((d) => d.isDefault) ??
         found[0];
       if (preferred) {
+        selectedNameRef.current = preferred.name;
         setSelectedName(preferred.name);
         const next = await getSpaceSnapshot(preferred.name, false);
+        if (reqId !== snapshotReqIdRef.current) return;
         setSnapshot(next);
+        setDistros((prev) =>
+          prev.map((d) =>
+            d.name === next.distro.name ? { ...d, state: next.distro.state } : d,
+          ),
+        );
       } else {
+        selectedNameRef.current = "";
+        setSelectedName("");
         setSnapshot(null);
       }
     } catch (err) {
+      if (reqId !== snapshotReqIdRef.current) return;
       setError(String(err));
     } finally {
-      setLoading(false);
+      if (reqId === snapshotReqIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [selectedName]);
+  }, []);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
 
   const handleSelectDistro = (name: string) => {
+    selectedNameRef.current = name;
     setSelectedName(name);
+    setDeleteTarget(null);
+    setSafetyResult(null);
+    setSafetyError(null);
+    setLastDeleteBanner(null);
     void loadSnapshot(name, false);
+  };
+
+  const handleManualRefresh = () => {
+    setExplorerRefreshToken((n) => n + 1);
+    void refreshAll();
   };
 
   const detectedUser = snapshot?.linux?.defaultUser ?? undefined;
@@ -85,7 +131,7 @@ export default function App() {
 
   const handleSafetyTest = async (e: React.FormEvent) => {
     e.preventDefault();
-    await runSafetyCheck(testPath);
+    await runSafetyCheck(testPath.trim());
   };
 
   const handleCheckSafetyFromExplorer = useCallback(
@@ -95,6 +141,24 @@ export default function App() {
       void runSafetyCheck(path);
     },
     [runSafetyCheck],
+  );
+
+  const handleRequestDelete = useCallback((path: string, asRoot: boolean) => {
+    setDeleteTarget({ path, asRoot });
+  }, []);
+
+  const handleDeleted = useCallback(
+    (result: DeleteResult) => {
+      setLastDeleteBanner(result);
+      setExplorerRefreshToken((n) => n + 1);
+      const activeDistro = selectedNameRef.current;
+      if (activeDistro) {
+        void loadSnapshot(activeDistro, false);
+      } else {
+        void refreshAll();
+      }
+    },
+    [loadSnapshot, refreshAll],
   );
 
   const vhdxOnDisk = snapshot?.vhdx?.onDiskBytes ?? 0;
@@ -148,7 +212,7 @@ export default function App() {
             )}
           </select>
 
-          <button className="btn btn-secondary" onClick={() => void refreshAll()} disabled={loading}>
+          <button className="btn btn-secondary" onClick={handleManualRefresh} disabled={loading}>
             {loading ? "Scanning..." : "Refresh"}
           </button>
         </div>
@@ -160,25 +224,83 @@ export default function App() {
         </div>
       )}
 
+      {lastDeleteBanner && (
+        <div className={`banner ${lastDeleteBanner.deleted ? "banner-ok" : "banner-warn"}`}>
+          <span>
+            {lastDeleteBanner.deleted ? (
+              <>
+                <strong>Deleted</strong> <code>{lastDeleteBanner.normalizedPath}</code>
+                {lastDeleteBanner.freedEstimateBytes > 0
+                  ? ` (${formatBytes(lastDeleteBanner.freedEstimateBytes)} freed inside Linux)`
+                  : ""}
+              </>
+            ) : (
+              <>
+                <strong>Deletion incomplete for</strong>{" "}
+                <code>{lastDeleteBanner.normalizedPath}</code>
+                {lastDeleteBanner.warnings.length > 0
+                  ? ` — ${lastDeleteBanner.warnings[0]}`
+                  : " — target still appears present; check permissions or open locks."}
+              </>
+            )}
+            {lastDeleteBanner.stoppedServices.length > 0
+              ? ` • Stopped: ${lastDeleteBanner.stoppedServices.join(", ")}`
+              : ""}
+          </span>
+          <div className="banner-actions">
+            {lastDeleteBanner.deleted && (
+              <button
+                type="button"
+                className="btn btn-primary btn-small"
+                onClick={() => {
+                  setLastDeleteBanner(null);
+                  setActiveTab("reclaim");
+                }}
+              >
+                Reclaim Space →
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={() => setLastDeleteBanner(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       {snapshot && (
         <>
-          {snapshot.warnings.length > 0 && (
-            <section className="warnings-stack">
-              {snapshot.warnings.map((warning) => (
-                <div key={warning} className="banner banner-warn">
-                  <span>{warning}</span>
-                  {snapshot.distro.state === "stopped" && !snapshot.linux && (
-                    <button
-                      className="btn btn-small"
-                      onClick={() => void loadSnapshot(snapshot.distro.name, true)}
-                    >
-                      Inspect Linux Usage
-                    </button>
-                  )}
-                </div>
-              ))}
-            </section>
-          )}
+          {snapshot.warnings.length > 0 &&
+            (() => {
+              const canInspectStopped = snapshot.distro.state === "stopped" && !snapshot.linux;
+              const stoppedWarningIdx = canInspectStopped
+                ? snapshot.warnings.findIndex((w) =>
+                    /stopped|not running|wake|linux df|inspect/i.test(w),
+                  )
+                : -1;
+              return (
+                <section className="warnings-stack">
+                  {snapshot.warnings.map((warning, idx) => (
+                    <div key={`${idx}-${warning}`} className="banner banner-warn">
+                      <span>{warning}</span>
+                      {canInspectStopped &&
+                        (idx === stoppedWarningIdx || (stoppedWarningIdx === -1 && idx === 0)) && (
+                          <button
+                            type="button"
+                            className="btn btn-small"
+                            onClick={() => void loadSnapshot(snapshot.distro.name, true)}
+                          >
+                            Inspect Linux Usage
+                          </button>
+                        )}
+                    </div>
+                  ))}
+                </section>
+              );
+            })()}
 
           <section className="metrics-grid">
             <article className="card">
@@ -233,6 +355,18 @@ export default function App() {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "reclaim"}
+          className={`tab-btn ${activeTab === "reclaim" ? "active" : ""}`}
+          onClick={() => setActiveTab("reclaim")}
+        >
+          Reclaim Space
+          {reclaimable > RECLAIM_BADGE_THRESHOLD_BYTES && (
+            <span className="tab-badge mono">{formatBytes(reclaimable)}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "overview"}
           className={`tab-btn ${activeTab === "overview" ? "active" : ""}`}
           onClick={() => setActiveTab("overview")}
@@ -264,10 +398,19 @@ export default function App() {
           distro={snapshot?.distro ?? null}
           defaultUser={snapshot?.linux?.defaultUser ?? null}
           homeDir={detectedHome}
+          refreshToken={explorerRefreshToken}
           onCheckSafety={handleCheckSafetyFromExplorer}
+          onRequestDelete={handleRequestDelete}
           onDistroWoken={() => void refreshAll()}
         />
       </div>
+
+      {activeTab === "reclaim" && (
+        <ReclaimStepper
+          distro={snapshot?.distro ?? null}
+          onReclaimFinished={() => void refreshAll()}
+        />
+      )}
 
       {activeTab === "overview" && (
         <>
@@ -282,13 +425,22 @@ export default function App() {
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  className="btn btn-primary btn-small"
-                  onClick={() => setActiveTab("explorer")}
-                >
-                  Open Space Explorer →
-                </button>
+                <div className="section-head-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-small"
+                    onClick={() => setActiveTab("explorer")}
+                  >
+                    Open Space Explorer →
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-small"
+                    onClick={() => setActiveTab("reclaim")}
+                  >
+                    Reclaim Space →
+                  </button>
+                </div>
               </div>
 
               <div className="stacked-bar" aria-label="VHDX allocation ratio">
@@ -340,10 +492,10 @@ export default function App() {
 
           <section className="bottom-grid">
             <article className="card">
-              <h2>Safety Guardrail Tester (M3 Engine)</h2>
+              <h2>Safety Guardrail &amp; Preflight Launcher</h2>
               <p className="muted">
-                Verify the Rust protected-path denylist before Smart Delete is wired in M3
-                {detectedUser ? ` (active user: ${detectedUser})` : ""}.
+                Test the Rust protected-path denylist or launch full M3 Smart Delete preflight on
+                any Linux path{detectedUser ? ` (active user: ${detectedUser})` : ""}.
               </p>
               <form className="safety-form" onSubmit={handleSafetyTest}>
                 <input
@@ -353,8 +505,16 @@ export default function App() {
                   onChange={(e) => setTestPath(e.target.value)}
                   placeholder="/usr/share/ollama"
                 />
-                <button type="submit" className="btn btn-primary">
+                <button type="submit" className="btn btn-secondary">
                   Check Path
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!snapshot || snapshot.distro.state === "stopped" || !testPath.trim()}
+                  onClick={() => handleRequestDelete(testPath.trim(), false)}
+                >
+                  Preflight...
                 </button>
               </form>
               {safetyError && <p className="text-danger">{safetyError}</p>}
@@ -382,11 +542,11 @@ export default function App() {
                   <strong>M2:</strong> Drill-down Linux folder size explorer over{" "}
                   <code>wsl.exe</code>
                 </li>
-                <li>
+                <li className="done">
                   <strong>M3:</strong> Preflight drawer (root ownership, systemd locks, unpushed git
                   commits) + safe deletion
                 </li>
-                <li>
+                <li className="done">
                   <strong>M4:</strong> One-click Reclaim stepper (<code>fstrim</code> →{" "}
                   <code>wsl --shutdown</code> → sparse-safe <code>diskpart</code> compaction)
                 </li>
@@ -394,6 +554,20 @@ export default function App() {
             </article>
           </section>
         </>
+      )}
+
+      {deleteTarget && snapshot && (
+        <DeletePreflightDrawer
+          distro={snapshot.distro.name}
+          targetPath={deleteTarget.path}
+          initialAsRoot={deleteTarget.asRoot}
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={handleDeleted}
+          onOpenReclaim={() => {
+            setDeleteTarget(null);
+            setActiveTab("reclaim");
+          }}
+        />
       )}
     </div>
   );

@@ -69,3 +69,12 @@ export function parentLinuxPath(linuxPath: string): string | null {
   }
   return normalized.slice(0, idx);
 }
+
+export function basenameLinuxPath(linuxPath: string): string {
+  const normalized = linuxPath.trim().replace(/\/+/g, "/").replace(/\/$/, "") || "/";
+  if (normalized === "/") {
+    return "/";
+  }
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}

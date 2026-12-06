@@ -131,3 +131,153 @@ pub struct DirectoryScan {
     pub warnings: Vec<String>,
     pub entries: Vec<DirectoryEntry>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RiskLevel {
+    Safe,
+    Caution,
+    High,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenHandleInfo {
+    pub pid: u32,
+    pub user: String,
+    pub command: String,
+    pub path: String,
+    pub access: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemdUnitRef {
+    pub unit: String,
+    pub active_state: String,
+    pub sub_state: String,
+    pub is_active: bool,
+    pub matched_property: String,
+    pub matched_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRepoStatus {
+    pub repo_path: String,
+    pub branch: String,
+    pub dirty_files: u64,
+    pub untracked_files: u64,
+    pub unpushed_commits: u64,
+    pub unpushed_subjects: Vec<String>,
+    pub has_remote: bool,
+    pub stash_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightReport {
+    pub distro: String,
+    pub path: String,
+    pub normalized_path: String,
+    pub exists: bool,
+    pub kind: Option<EntryKind>,
+    pub size_bytes: u64,
+    pub default_user: Option<String>,
+    pub scanned_as_root: bool,
+    pub uid: Option<u32>,
+    pub owner: Option<String>,
+    pub parent_owner: Option<String>,
+    pub requires_root: bool,
+    pub root_reason: Option<String>,
+    pub nested_other_owners: Vec<String>,
+    pub unreadable_count: u64,
+    pub protected_verdict: ProtectedPathVerdict,
+    pub open_handles: Vec<OpenHandleInfo>,
+    pub systemd_units: Vec<SystemdUnitRef>,
+    pub git_repos: Vec<GitRepoStatus>,
+    pub risk_level: RiskLevel,
+    pub warnings: Vec<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteResult {
+    pub distro: String,
+    pub path: String,
+    pub normalized_path: String,
+    pub deleted: bool,
+    pub used_root: bool,
+    pub stopped_services: Vec<String>,
+    pub freed_estimate_bytes: u64,
+    pub duration_ms: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockerProcess {
+    pub name: String,
+    pub pid: u32,
+    pub category: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimPreflight {
+    pub distro: String,
+    pub distro_state: DistroState,
+    pub vhdx_path: String,
+    pub vhdx_logical_bytes: u64,
+    pub vhdx_on_disk_bytes: u64,
+    pub is_sparse: bool,
+    pub linux_used_bytes: Option<u64>,
+    pub reclaimable_bytes: u64,
+    pub host_drive: Option<HostDriveUsage>,
+    pub running_distros: Vec<String>,
+    pub docker_running: bool,
+    pub blockers: Vec<BlockerProcess>,
+    pub warnings: Vec<String>,
+    pub can_compact: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FstrimResult {
+    pub distro: String,
+    pub trimmed_bytes: u64,
+    pub raw_output: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownResult {
+    pub all_stopped: bool,
+    pub remaining_running: Vec<String>,
+    pub polls: u32,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactResult {
+    pub distro: String,
+    pub vhdx_path: String,
+    pub sparse_was_on: bool,
+    pub sparse_toggled_off: bool,
+    pub sparse_restored: bool,
+    pub before_on_disk_bytes: u64,
+    pub after_on_disk_bytes: u64,
+    pub reclaimed_vhdx_bytes: u64,
+    pub before_host_free_bytes: Option<u64>,
+    pub after_host_free_bytes: Option<u64>,
+    pub reclaimed_host_bytes: u64,
+    pub host_drive_root: Option<String>,
+    pub diskpart_log: String,
+    pub duration_ms: u64,
+    pub warnings: Vec<String>,
+}

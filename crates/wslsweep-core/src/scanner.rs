@@ -6,12 +6,12 @@ use crate::safety::{check_protected_path, normalize_linux_path};
 
 pub const SCANNER_PY: &str = include_str!("scanner.py");
 
-const BLOCKED_SCAN_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/mnt"];
+const BLOCKED_SCAN_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/mnt", "/run"];
 
 /// Normalizes and validates a Linux target path before scanning inside WSL.
 ///
-/// Rejects virtual/kernel filesystems (`/proc`, `/sys`, `/dev`) and Windows host mounts (`/mnt`)
-/// so scanning never crawls `C:\` over 9P or hangs on virtual procfs trees.
+/// Rejects virtual/kernel/runtime filesystems (`/proc`, `/sys`, `/dev`, `/run`) and Windows host
+/// mounts (`/mnt`) so scanning never crawls `C:\` over 9P or hangs on virtual procfs trees.
 pub fn validate_scan_path(path: &str) -> Result<String, CoreError> {
     let normalized = normalize_linux_path(path)?;
 
@@ -20,7 +20,7 @@ pub fn validate_scan_path(path: &str) -> Result<String, CoreError> {
             let reason = if *prefix == "/mnt" {
                 "Windows-mounted drives under /mnt should be inspected from Windows rather than crawled via WSL 9P."
             } else {
-                "Virtual kernel filesystems (/proc, /sys, /dev) do not occupy VHDX disk space."
+                "Virtual/runtime filesystems (/proc, /sys, /dev, /run) do not occupy VHDX disk space."
             };
             return Err(CoreError::ScanBlocked(normalized, reason.to_string()));
         }
@@ -190,7 +190,17 @@ mod tests {
         assert_eq!(validate_scan_path("/usr/share/../lib").unwrap(), "/usr/lib");
         assert_eq!(validate_scan_path("/").unwrap(), "/");
 
-        for blocked in ["/mnt", "/mnt/c", "/mnt/c/Users", "/proc", "/proc/1", "/sys", "/dev"] {
+        for blocked in [
+            "/mnt",
+            "/mnt/c",
+            "/mnt/c/Users",
+            "/proc",
+            "/proc/1",
+            "/sys",
+            "/dev",
+            "/run",
+            "/run/systemd",
+        ] {
             assert!(
                 matches!(validate_scan_path(blocked), Err(CoreError::ScanBlocked(_, _))),
                 "expected `{blocked}` to be scan-blocked"

@@ -13,7 +13,9 @@ interface SpaceExplorerProps {
   distro: DistroSummary | null;
   defaultUser: string | null;
   homeDir: string | null;
+  refreshToken: number;
   onCheckSafety: (path: string) => void;
+  onRequestDelete: (path: string, scannedAsRoot: boolean) => void;
   onDistroWoken: () => void;
 }
 
@@ -34,12 +36,15 @@ export default function SpaceExplorer({
   distro,
   defaultUser,
   homeDir,
+  refreshToken,
   onCheckSafety,
+  onRequestDelete,
   onDistroWoken,
 }: SpaceExplorerProps) {
   const initialPath = homeDir || "/";
   const [currentPath, setCurrentPath] = useState<string>(initialPath);
   const [pathInput, setPathInput] = useState<string>(initialPath);
+  const [lastAttemptedPath, setLastAttemptedPath] = useState<string>(initialPath);
   const [maxDepth, setMaxDepth] = useState<1 | 2>(2);
   const [showHidden, setShowHidden] = useState<boolean>(true);
   const [asRoot, setAsRoot] = useState<boolean>(false);
@@ -54,6 +59,8 @@ export default function SpaceExplorer({
 
   const requestIdRef = useRef(0);
   const lastDistroRef = useRef<string>("");
+  const prevIsStoppedRef = useRef<boolean>(distro?.state === "stopped");
+  const lastRefreshTokenRef = useRef<number>(refreshToken);
   const scanCacheRef = useRef<Map<string, DirectoryScan>>(new Map());
 
   const distroName = distro?.name ?? "";
@@ -68,6 +75,7 @@ export default function SpaceExplorer({
       if (!targetDistro) {
         return;
       }
+      setLastAttemptedPath(targetPath);
       const cacheKey = `${targetDistro}|${targetPath}|${opts.depth}|${opts.root ? "root" : "user"}`;
       if (!opts.force) {
         const cached = scanCacheRef.current.get(cacheKey);
@@ -121,19 +129,30 @@ export default function SpaceExplorer({
     [onDistroWoken],
   );
 
-  // Sync default path when switching distros or when homeDir becomes known for the first time.
+  // Sync default path when switching distros or transitioning from stopped -> running.
   useEffect(() => {
     if (!distroName) {
+      requestIdRef.current += 1;
+      lastDistroRef.current = "";
+      prevIsStoppedRef.current = isStopped;
+      setLoading(false);
       setScan(null);
+      setError(null);
+      setSelectedEntry(null);
+      setExpandedPaths(new Set());
       return;
     }
 
     const distroChanged = lastDistroRef.current !== distroName;
     if (distroChanged) {
+      requestIdRef.current += 1;
       lastDistroRef.current = distroName;
+      prevIsStoppedRef.current = isStopped;
       const startPath = homeDir || "/";
       setCurrentPath(startPath);
       setPathInput(startPath);
+      setLastAttemptedPath(startPath);
+      setLoading(false);
       setScan(null);
       setError(null);
       setSelectedEntry(null);
@@ -141,8 +160,19 @@ export default function SpaceExplorer({
       if (!isStopped) {
         void runScan(distroName, startPath, { depth: maxDepth, root: asRoot, wake: false });
       }
+      return;
     }
-  }, [distroName, homeDir, isStopped, maxDepth, asRoot, runScan]);
+
+    const transitionedToRunning = prevIsStoppedRef.current && !isStopped;
+    prevIsStoppedRef.current = isStopped;
+    if (transitionedToRunning && !scan && !loading) {
+      const target = homeDir || currentPath || "/";
+      setCurrentPath(target);
+      setPathInput(target);
+      setLastAttemptedPath(target);
+      void runScan(distroName, target, { depth: maxDepth, root: asRoot, wake: false });
+    }
+  }, [distroName, homeDir, isStopped, scan, loading, currentPath, maxDepth, asRoot, runScan]);
 
   // If distro was already selected before homeDir arrived on initial snapshot load, jump from "/" to homeDir once.
   useEffect(() => {
@@ -157,9 +187,27 @@ export default function SpaceExplorer({
     ) {
       setCurrentPath(homeDir);
       setPathInput(homeDir);
+      setLastAttemptedPath(homeDir);
       void runScan(distroName, homeDir, { depth: maxDepth, root: asRoot, wake: false });
     }
   }, [distroName, isStopped, homeDir, scan, loading, currentPath, maxDepth, asRoot, runScan]);
+
+  // Invalidate cache and rescan current directory whenever a deletion completes.
+  useEffect(() => {
+    if (refreshToken === lastRefreshTokenRef.current) {
+      return;
+    }
+    lastRefreshTokenRef.current = refreshToken;
+    scanCacheRef.current.clear();
+    if (distroName && !isStopped) {
+      void runScan(distroName, currentPath, {
+        depth: maxDepth,
+        root: asRoot,
+        wake: false,
+        force: true,
+      });
+    }
+  }, [refreshToken, distroName, isStopped, currentPath, maxDepth, asRoot, runScan]);
 
   const navigateTo = useCallback(
     (
@@ -167,20 +215,21 @@ export default function SpaceExplorer({
       override?: { depth?: 1 | 2; root?: boolean; wake?: boolean; force?: boolean },
     ) => {
       if (!distroName) return;
-      const trimmed = nextPath.trim() || "/";
+      const resolved = nextPath || "/";
       const depth = override?.depth ?? maxDepth;
       const root = override?.root ?? asRoot;
       const wake = override?.wake ?? false;
       const force = override?.force ?? false;
-      setPathInput(trimmed);
-      void runScan(distroName, trimmed, { depth, root, wake, force });
+      setPathInput(resolved);
+      setLastAttemptedPath(resolved);
+      void runScan(distroName, resolved, { depth, root, wake, force });
     },
     [distroName, maxDepth, asRoot, runScan],
   );
 
   const handlePathSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    navigateTo(pathInput);
+    navigateTo(pathInput.trim() || "/");
   };
 
   const handleToggleRoot = () => {
@@ -446,6 +495,23 @@ export default function SpaceExplorer({
                   Open
                 </button>
               )}
+              {!entry.isMountBoundary && (
+                <button
+                  type="button"
+                  className={`btn-inline ${entry.isProtected ? "btn-inline-muted" : "btn-inline-danger"}`}
+                  title={
+                    entry.isProtected
+                      ? entry.protectedReason ?? "Protected path (view preflight verdict)"
+                      : `Run Smart Delete preflight for ${entry.path}`
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRequestDelete(entry.path, asRoot);
+                  }}
+                >
+                  {entry.isProtected ? "Guard" : "Delete"}
+                </button>
+              )}
             </div>
           </div>
 
@@ -460,8 +526,8 @@ export default function SpaceExplorer({
         <div>
           <h2>Visual Space Explorer</h2>
           <p className="muted">
-            Click any folder to drill down, expand <code>▸</code> to peek inside, or inspect root
-            and protected paths before M3 Smart Delete.
+            Click any folder to drill down, expand <code>▸</code> to peek inside, or click{" "}
+            <strong>Delete</strong> to run the M3 Preflight Safety Engine before removing anything.
           </p>
         </div>
 
@@ -580,7 +646,7 @@ export default function SpaceExplorer({
               className="btn btn-small"
               onClick={() => {
                 setAsRoot(true);
-                navigateTo(currentPath, { root: true });
+                navigateTo(lastAttemptedPath || currentPath, { root: true });
               }}
             >
               Retry as root
@@ -589,27 +655,55 @@ export default function SpaceExplorer({
         </div>
       )}
 
-      {scan && scan.warnings.length > 0 && (
-        <div className="warnings-stack">
-          {scan.warnings.map((warning) => (
-            <div key={warning} className="banner banner-warn">
-              <span>{warning}</span>
-              {!scan.scannedAsRoot && scan.unreadableCount > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  onClick={() => {
-                    setAsRoot(true);
-                    navigateTo(currentPath, { root: true });
-                  }}
-                >
-                  Re-scan as root
-                </button>
+      {scan &&
+        scan.warnings.length > 0 &&
+        (() => {
+          const canRescanAsRoot = !scan.scannedAsRoot && scan.unreadableCount > 0;
+          const permWarningIdx = canRescanAsRoot
+            ? scan.warnings.findIndex((w) =>
+                /unreadable|could not be read|permission|scan as root/i.test(w),
+              )
+            : -1;
+          return (
+            <div className="warnings-stack">
+              {scan.warnings.map((warning, idx) => (
+                <div key={`${idx}-${warning}`} className="banner banner-warn">
+                  <span>{warning}</span>
+                  {canRescanAsRoot && idx === permWarningIdx && (
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      onClick={() => {
+                        setAsRoot(true);
+                        navigateTo(currentPath, { root: true });
+                      }}
+                    >
+                      Re-scan as root
+                    </button>
+                  )}
+                </div>
+              ))}
+              {canRescanAsRoot && permWarningIdx === -1 && (
+                <div className="banner banner-warn">
+                  <span>
+                    {scan.unreadableCount} entr{scan.unreadableCount === 1 ? "y" : "ies"} could not
+                    be read with current permissions.
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    onClick={() => {
+                      setAsRoot(true);
+                      navigateTo(currentPath, { root: true });
+                    }}
+                  >
+                    Re-scan as root
+                  </button>
+                </div>
               )}
             </div>
-          ))}
-        </div>
-      )}
+          );
+        })()}
 
       <div className="explorer-meta-bar">
         <div className="meta-stats">
@@ -660,7 +754,8 @@ export default function SpaceExplorer({
         <div className="explorer-table-body">
           {loading && !scan ? (
             <div className="explorer-placeholder">
-              Scanning <code>{currentPath}</code> inside <strong>{distro.name}</strong>...
+              Scanning <code>{lastAttemptedPath || currentPath}</code> inside{" "}
+              <strong>{distro.name}</strong>...
             </div>
           ) : visibleEntries.length === 0 ? (
             <div className="explorer-placeholder">
@@ -689,7 +784,7 @@ export default function SpaceExplorer({
               {selectedEntry.isRootOwned ? " • Root-owned" : ""}
               {selectedEntry.isProtected
                 ? ` • Protected: ${selectedEntry.protectedReason}`
-                : " • Eligible for M3 Smart Delete"}
+                : " • Ready for Smart Delete preflight"}
             </div>
           </div>
 
@@ -703,11 +798,20 @@ export default function SpaceExplorer({
             </button>
             <button
               type="button"
-              className="btn btn-small btn-primary"
+              className="btn btn-small"
               onClick={() => onCheckSafety(selectedEntry.path)}
             >
-              Check Safety
+              Quick Check
             </button>
+            {!selectedEntry.isMountBoundary && (
+              <button
+                type="button"
+                className={`btn btn-small ${selectedEntry.isProtected ? "" : "btn-danger"}`}
+                onClick={() => onRequestDelete(selectedEntry.path, asRoot)}
+              >
+                Smart Delete...
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -141,9 +141,24 @@ pub fn parse_mount_discard(raw: &str) -> bool {
         .any(|opt| opt.trim().eq_ignore_ascii_case("discard"))
 }
 
-/// Normalizes a Windows Lxss Registry `BasePath` by stripping the `\\?\` extended path prefix.
+/// Parses `wsl.exe --list --running --quiet` output into distro names.
+pub fn parse_wsl_list_quiet(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|l| l.replace('\r', "").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Normalizes a Windows Lxss Registry `BasePath` by stripping the `\\?\` extended path prefix
+/// and converting `\\?\UNC\server\share` to `\\server\share`.
 pub fn normalize_lxss_base_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    if let Some(unc_rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc_rest}");
+    }
     trimmed
         .strip_prefix(r"\\?\")
         .unwrap_or(trimmed)
@@ -224,6 +239,19 @@ Filesystem         1B-blocks         Used    Available Use% Mounted on\n\
         let norm = normalize_lxss_base_path(raw);
         assert_eq!(norm, r"C:\Users\evanj\AppData\Local\wsl\{d5e4f530}");
         assert_eq!(extract_drive_root(raw).as_deref(), Some(r"C:\"));
+
+        let unc = r"\\?\UNC\fileserver\wsl\Ubuntu\";
+        assert_eq!(normalize_lxss_base_path(unc), r"\\fileserver\wsl\Ubuntu");
+        assert_eq!(extract_drive_root(unc), None);
+    }
+
+    #[test]
+    fn parses_wsl_list_quiet_output() {
+        let raw = "Ubuntu\r\n  Ubuntu 24.04  \r\n\r\n";
+        assert_eq!(
+            parse_wsl_list_quiet(raw),
+            vec!["Ubuntu".to_string(), "Ubuntu 24.04".to_string()]
+        );
     }
 
     #[test]
